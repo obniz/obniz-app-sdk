@@ -5,6 +5,13 @@ import { User } from 'obniz-cloud-sdk/sdk';
 import { getSdk } from 'obniz-cloud-sdk';
 import { DeviceInfo } from './types/device';
 import { Slave } from './Slave';
+import { settledWithin } from './utils/common';
+
+/**
+ * How long stop() waits for a running onStart(). There is a limit because
+ * onStart() may never finish.
+ */
+const ON_START_WAIT_LIMIT_MS = 60 * 1000;
 
 /**
  * This class is exported from this library
@@ -23,6 +30,7 @@ export class Worker<O extends IObniz> {
   public state: 'stopped' | 'starting' | 'started' | 'stopping' = 'stopped';
   protected readonly _obnizOption: IObnizOptions;
   public user?: User | null;
+  private _runningOnStart?: Promise<void>;
   private _cloudSdk: ReturnType<typeof getSdk> | null;
 
   constructor(
@@ -113,10 +121,22 @@ export class Worker<O extends IObniz> {
       throw new Error(`invalid state`);
     }
     this.state = 'starting';
-    if (onInstall) {
-      await this.onInstall();
+    this._runningOnStart = (async () => {
+      if (onInstall) {
+        await this.onInstall();
+      }
+      await this.onStart();
+    })();
+    try {
+      await this._runningOnStart;
+    } finally {
+      this._runningOnStart = undefined;
     }
-    await this.onStart();
+
+    // stop() was called while onStart() was running. Stay stopped.
+    if (this.state !== 'starting') {
+      return;
+    }
 
     this.state = 'started';
 
@@ -184,6 +204,10 @@ export class Worker<O extends IObniz> {
   async stop(): Promise<void> {
     if (this.state === 'starting' || this.state === 'started') {
       this.state = 'stopping';
+      if (this._runningOnStart) {
+        // Let onStart() finish first, so that everything it sets up is released.
+        await settledWithin(this._runningOnStart, ON_START_WAIT_LIMIT_MS);
+      }
       if (this.obniz) {
         try {
           await this.obniz.closeWait();

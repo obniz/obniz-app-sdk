@@ -7,7 +7,7 @@ const AutoCreateLuaScript = `redis.replicate_commands()local a=redis.call('KEYS'
 
 const AutoRelocateLuaScript = `redis.replicate_commands()local a=redis.call('KEYS','slave:*:heartbeat')local b=redis.call('KEYS','workers:*')if#a==0 then return{err='NO_ACCEPTABLE_WORKER'}end;local c;for d=1,#b do local e=redis.call('HEXISTS',b[d],KEYS[1])if e==1 then c=string.match(b[d],"workers:(.+)")break end end;if c==nil then return{err='NOT_INSTALLED'}end;if ARGV[1]=='false'then local f=redis.call('EXISTS','slave:'..c..':heartbeat')if not(f==0)then return{err='NO_NEED_TO_RELOCATE'}end end;local g;local h;for d=1,#a do local i=string.match(a[d],"slave:(.+):heartbeat")if not(i==c)then local j=redis.call('HLEN','workers:'..i)if h==nil or h>=j then g=i;h=j end end end;if g==nil then return{err='NO_OTHER_ACCEPTABLE_WORKER'}end;local k=cjson.decode(redis.call('HGET','workers:'..c,KEYS[1]))local l=k;local m=redis.call('TIME')local n=m[1]l['instanceName']=g;l['updatedMillisecond']=n;local o=cjson.encode(l)local p=redis.call('HSET','workers:'..g,KEYS[1],o)local q=redis.call('HGET','workers:'..g,KEYS[1])local r=redis.call('HDEL','workers:'..c,KEYS[1])return{q}`;
 
-const UpdateInstallLuaScript = `redis.replicate_commands()local a=redis.call('KEYS','slave:*:heartbeat')local b=redis.call('KEYS','workers:*')if#a==0 then return{err='NO_RUNNING_WORKER'}end;local c;for d=1,#b do local e=redis.call('HEXISTS',b[d],KEYS[1])if e==1 then c=string.match(b[d],"workers:(.+)")break end end;if c==nil then return{err='NOT_INSTALLED'}end;local f=cjson.decode(redis.call('HGET','workers:'..c,KEYS[1]))local g=cjson.decode(ARGV[1])local h=f;for i,j in pairs(g)do h[i]=j end;local k=cjson.encode(h)local l=redis.call('HSET','workers:'..c,KEYS[1],k)local m=redis.call('HGET','workers:'..c,KEYS[1])return{m}`;
+const UpdateInstallLuaScript = `redis.replicate_commands()local a=redis.call('KEYS','workers:*')local b;for c=1,#a do local d=redis.call('HEXISTS',a[c],KEYS[1])if d==1 then b=string.match(a[c],"workers:(.+)")break end end;if b==nil then return{err='NOT_INSTALLED'}end;local e=cjson.decode(redis.call('HGET','workers:'..b,KEYS[1]))local f=cjson.decode(ARGV[1])local g=e;for h,i in pairs(f)do g[h]=i end;local j=cjson.encode(g)local k=redis.call('HSET','workers:'..b,KEYS[1],j)local l=redis.call('HGET','workers:'..b,KEYS[1])return{l}`;
 
 const AllRelocateLuaScript = `local function a(b,c)for d=1,#b do if b[d]==c then return true end end;return false end;redis.replicate_commands()local e=redis.call('KEYS','slave:*:heartbeat')local f=redis.call('KEYS','workers:*')if#e==0 then return{err='NO_WORKER'}end;local g={}local h=0;for d=1,#e do local c=string.match(e[d],"slave:(.+):heartbeat")if a(f,'workers:'..c)then local i=redis.call('HLEN','workers:'..c)table.insert(g,{key=c,count=i})h=h+i else table.insert(g,{key=c,count=0})end end;local j=math.floor(h/#g)for k=1,#g do table.sort(g,function(l,m)return l.count>m.count end)local n=g[1]local o=g[#g]if o.count==j then break end;local p=math.min(math.floor((n.count-o.count)/2),j)local q=redis.call('HGETALL','workers:'..n.key)for d=1,p*2,2 do local r=cjson.decode(q[d+1])local s=r;local t=redis.call('TIME')[1]s['instanceName']=o.key;s['updatedMillisecond']=t;local u=cjson.encode(s)local v=redis.call('HSET','workers:'..o.key,q[d],u)local w=redis.call('HDEL','workers:'..n.key,q[d])end;g[1]={key=g[1].key,count=g[1].count-p}g[#g]={key=g[#g].key,count=g[#g].count+p}end`;
 
@@ -171,7 +171,6 @@ export class RedisInstallStore extends InstallStoreBase {
     } catch (e) {
       if (e instanceof Error) {
         switch (e.message) {
-          case 'NO_RUNNING_WORKER':
           case 'NOT_INSTALLED':
             throw new Error(e.message);
           default:
@@ -180,6 +179,15 @@ export class RedisInstallStore extends InstallStoreBase {
       }
       throw e;
     }
+  }
+
+  public async finalizeWorkerRelocation(
+    instanceName: string,
+    inactiveBefore: number
+  ): Promise<void> {
+    // autoRelocate removes only the transferred assignment with HDEL; Redis
+    // deletes the hash when empty. Offline heartbeats expire by TTL.
+    // Bulk deletion here could erase skipped assignments or a renewed heartbeat.
   }
 
   public async remove(id: string): Promise<void> {

@@ -8,8 +8,15 @@ import { ManagedInstall } from './install_store/InstallStoreBase';
 import { deepEqual } from 'fast-equals';
 import { MessageBodies } from './utils/message';
 import { DeviceInfo } from './types/device';
-import { wait } from './utils/common';
+import { settledWithin, wait } from './utils/common';
 import { ObnizAppTimeoutError } from './Errors';
+
+/**
+ * Workers are started one by one, but a synchronize does not wait longer than
+ * this for each of them. Otherwise a worker whose onStart() never finishes
+ * keeps all the others from starting.
+ */
+const WORKER_START_WAIT_LIMIT_MS = 1000;
 
 interface WorkerKeyRequestExecute {
   requestId: string;
@@ -32,6 +39,8 @@ export class Slave<O extends IObniz> {
   protected _workers: { [key: string]: Worker<O> } = {};
   protected _interval: ReturnType<typeof setTimeout> | null = null;
   protected _syncing = false;
+  private _nextSynchronize?: MessageBodies['synchronize'];
+  private _isShutdown = false;
 
   private _workerKeyRequestExecutes: {
     [requestId: string]: WorkerKeyRequestExecute;
@@ -276,35 +285,49 @@ export class Slave<O extends IObniz> {
         'Cannot fetch installs from Redis because the instance is not connected to Redis.'
       );
     }
-    try {
-      const redis = this._adaptor.getRedisInstance();
-      const rawInstalls = await redis.hgetall(
-        `workers:${this._app._options.instanceName}`
-      );
-      const installs: { [id: string]: DeviceInfo } = {};
-      for (const obnizId in rawInstalls) {
-        installs[obnizId] = (
-          JSON.parse(rawInstalls[obnizId]) as ManagedInstall
-        ).install;
-      }
-      return installs;
-    } catch (e) {
-      logger.error(e);
+    const redis = this._adaptor.getRedisInstance();
+    const rawInstalls = await redis.hgetall(
+      `workers:${this._app._options.instanceName}`
+    );
+    const installs: { [id: string]: DeviceInfo } = {};
+    for (const obnizId in rawInstalls) {
+      installs[obnizId] = (
+        JSON.parse(rawInstalls[obnizId]) as ManagedInstall
+      ).install;
     }
-    return {};
+    return installs;
   }
 
   /**
    * Receive Master Generated List and compare current apps.
+   *
+   * Only one runs at a time. Another one arriving meanwhile is applied
+   * afterwards. If there are several, only the latest one matters.
    */
   protected async _synchronize(
     options: MessageBodies['synchronize']
   ): Promise<void> {
+    this._nextSynchronize = options;
     if (this._syncing) {
       return;
     }
     this._syncing = true;
+    while (this._nextSynchronize && !this._isShutdown) {
+      const next = this._nextSynchronize;
+      this._nextSynchronize = undefined;
+      try {
+        await this._applySynchronize(next);
+      } catch (e) {
+        // The installs could not be read. Keep the current workers as they are.
+        logger.error(e);
+      }
+    }
+    this._syncing = false;
+  }
 
+  private async _applySynchronize(
+    options: MessageBodies['synchronize']
+  ): Promise<void> {
     const installs =
       options.syncType === 'list'
         ? options.installs
@@ -330,11 +353,12 @@ export class Slave<O extends IObniz> {
     } catch (e) {
       logger.error(e);
     }
-
-    this._syncing = false;
   }
 
   protected async _startOneWorker(deviceInfo: DeviceInfo): Promise<void> {
+    if (this._isShutdown) {
+      return;
+    }
     logger.info(`New Worker Start id=${deviceInfo.id}`);
 
     const wclass = this._app._options.workerClassFunction(deviceInfo);
@@ -344,7 +368,30 @@ export class Slave<O extends IObniz> {
     });
 
     this._workers[deviceInfo.id] = worker;
-    await worker.start();
+    try {
+      await worker.start();
+    } catch (e) {
+      // Unregister it, so that the next synchronize starts it again.
+      if (this._workers[deviceInfo.id] === worker) {
+        await this._stopOneWorker(deviceInfo.id);
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Start a worker without letting it affect the others: a failure is only
+   * logged, and a slow start goes on in the background.
+   */
+  private async _startOneWorkerIsolated(deviceInfo: DeviceInfo): Promise<void> {
+    const starting = this._startOneWorker(deviceInfo).catch((e) => {
+      logger.error(`Worker failed to start id=${deviceInfo.id}`, e);
+    });
+    if (!(await settledWithin(starting, WORKER_START_WAIT_LIMIT_MS))) {
+      logger.info(
+        `Worker is still starting id=${deviceInfo.id}. Go on with the others.`
+      );
+    }
   }
 
   protected async _startOrRestartOneWorker(
@@ -357,9 +404,9 @@ export class Slave<O extends IObniz> {
     if (oldWorker && !deepEqual(copyDevice, copyInstall)) {
       logger.info(`App config changed id=${deviceInfo.id}`);
       await this._stopOneWorker(deviceInfo.id);
-      await this._startOneWorker(deviceInfo);
+      await this._startOneWorkerIsolated(deviceInfo);
     } else if (!oldWorker) {
-      await this._startOneWorker(deviceInfo);
+      await this._startOneWorkerIsolated(deviceInfo);
     }
   }
 
@@ -414,6 +461,7 @@ export class Slave<O extends IObniz> {
   }
 
   public async onShutdown() {
+    this._isShutdown = true;
     for (const id in this._workers) {
       await this._stopOneWorker(id);
     }
@@ -427,7 +475,9 @@ export class Slave<O extends IObniz> {
       logger.error(`Not found specified worker id=${obnizId}`);
       return false;
     }
-    await this._stopOneWorker(obnizId);
+    // Not awaited. Otherwise a running synchronize may find it missing and
+    // start it as well.
+    this._stopOneWorker(obnizId);
     await this._startOneWorker(worker.deviceInfo);
     logger.info(`App restarted id=${obnizId}`);
     return true;

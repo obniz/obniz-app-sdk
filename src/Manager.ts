@@ -12,6 +12,7 @@ import {
 } from './Errors';
 import { MemoryWorkerStore } from './worker_store/MemoryWorkerStore';
 import {
+  WORKER_HEARTBEAT_TIMEOUT_MS,
   WorkerInstance,
   WorkerStoreBase,
 } from './worker_store/WorkerStoreBase';
@@ -67,6 +68,14 @@ export class Manager {
   private _express?: ReturnType<ReturnType<typeof express>['listen']>;
   private customFetcher?: FetcherFunction;
 
+  /** Workers that were running at the previous health check. */
+  private _liveWorkerNames: Set<string> = new Set();
+  /**
+   * Set once no worker is running, until the retained installs have been handed
+   * out again. The workers are not notified in the meantime.
+   */
+  private _outage?: 'noWorker' | 'waiting' | 'recovering';
+
   // Note: moved to _installStore
   // private _allInstalls: { [key: string]: ManagedInstall } = {};
 
@@ -99,9 +108,8 @@ export class Manager {
       installIds: string[]
     ) => {
       if (!(this._workerStore instanceof MemoryWorkerStore)) return;
-      const exist = await this._workerStore.getWorkerInstance(
-        reportInstanceName
-      );
+      const exist =
+        await this._workerStore.getWorkerInstance(reportInstanceName);
       if (exist) {
         this._workerStore.updateWorkerInstance(reportInstanceName, {
           installIds,
@@ -227,7 +235,28 @@ export class Manager {
    */
   private async onInstanceMissed(instanceName: string) {
     logger.info(`worker lost ${instanceName}`);
-    // delete immediately
+    // Every autoRelocate would fail without a live destination; the retained
+    // assignments are retried by the next health check once a worker returns.
+    if (!(await this._hasLiveWorker())) {
+      logger.warn(`relocation of ${instanceName} deferred: no live worker`);
+      return;
+    }
+
+    await this._relocateInstalls(instanceName);
+
+    // synchronize
+    this.synchronize()
+      .then()
+      .catch((e) => {
+        logger.error(e);
+      });
+  }
+
+  /**
+   * Move the installs of a lost worker to the live ones.
+   */
+  private async _relocateInstalls(instanceName: string) {
+    const inactiveBefore = Date.now() - WORKER_HEARTBEAT_TIMEOUT_MS;
     const diedWorker = await this._workerStore.getWorkerInstance(instanceName);
     if (!diedWorker) throw new Error('Failed get diedWorker status');
 
@@ -237,12 +266,14 @@ export class Manager {
     );
     for await (const install of Object.keys(missedInstalls)) {
       try {
-        const instance = await this._installStore.autoRelocate(install, false);
+        await this._installStore.autoRelocate(install, false);
       } catch (e) {
         if (e instanceof Error) {
           switch (e.message) {
             case 'NO_NEED_TO_RELOCATE':
-              logger.info(`${install} already moved available worker.`);
+              logger.info(
+                `${install} relocation skipped: current worker is available.`
+              );
               break;
             default:
               logger.error(`Failed autoRelocate: ${e.message} (${e.name})`);
@@ -254,14 +285,10 @@ export class Manager {
       }
     }
 
-    await this._workerStore.deleteWorkerInstance(instanceName);
-
-    // synchronize
-    this.synchronize()
-      .then()
-      .catch((e) => {
-        logger.error(e);
-      });
+    await this._installStore.finalizeWorkerRelocation(
+      instanceName,
+      inactiveBefore
+    );
   }
 
   /**
@@ -329,7 +356,11 @@ export class Manager {
         }
       }
 
-      await this.synchronize();
+      // Without a live worker nothing could be assigned, and after an outage the
+      // installs are handed out first. The health check notifies the workers then.
+      if (!this._outage && (await this._hasLiveWorker())) {
+        await this.synchronize();
+      }
       success = true;
     } catch (e) {
       console.error(e);
@@ -530,7 +561,7 @@ export class Manager {
     for await (const key of Object.keys(list)) {
       const one = list[key];
       if (one.type === 'install.update' && one.payload.device) {
-        this._updateDevice(
+        await this._updateDevice(
           one.payload.device.id,
           one.payload.device as DeviceInfo
         );
@@ -620,15 +651,100 @@ export class Manager {
   }
 
   private async _healthCheck() {
-    const current = Date.now();
-    // Each room
-    const instances = await this._workerStore.getAllWorkerInstances();
-    for (const [id, instance] of Object.entries(instances)) {
-      if (instance.updatedMillisecond + 30 * 1000 < current) {
-        // over time.
-        this._onHealthCheckFailedWorkerInstance(instance);
+    const workers = Object.values(
+      await this._workerStore.getAllWorkerInstances()
+    );
+    // Handing out many installs can take longer than the interval.
+    if (this._outage === 'recovering') return;
+
+    const liveWorkers = workers.filter((w) => this._workerStore.isLive(w));
+    const lostWorkers = workers.filter((w) => !this._workerStore.isLive(w));
+
+    if (liveWorkers.length === 0) {
+      this._liveWorkerNames.clear();
+      if (lostWorkers.length > 0) {
+        if (!this._outage) {
+          logger.warn(
+            'no live worker: installs are retained until one is back'
+          );
+        }
+        this._outage = 'noWorker';
       }
+      return;
     }
+
+    if (this._outage) {
+      // Workers rarely return together. Wait one interval for the others so that
+      // the first one does not receive every install.
+      if (this._outage === 'noWorker' && lostWorkers.length > 0) {
+        this._outage = 'waiting';
+        return;
+      }
+      await this._recoverFromOutage(lostWorkers);
+      return;
+    }
+
+    for (const worker of lostWorkers) {
+      this._onHealthCheckFailedWorkerInstance(worker);
+    }
+
+    // A worker that is back neither has to wait for the next full sync to start
+    // its installs nor keeps running those that were relocated meanwhile.
+    const isBack = liveWorkers.some((w) => !this._liveWorkerNames.has(w.name));
+    if (isBack && lostWorkers.length === 0) await this._notifyWorkers();
+    this._liveWorkerNames = new Set(liveWorkers.map((w) => w.name));
+  }
+
+  /**
+   * Hand out the installs that were retained while no worker was running.
+   * If this fails, the next health check still notifies the workers, because it
+   * regards all of them as back.
+   */
+  private async _recoverFromOutage(lostWorkers: WorkerInstance[]) {
+    this._outage = 'recovering';
+    try {
+      if (!(await this._claimRecovery())) return;
+      logger.info('workers are back: handing out the retained installs');
+      for (const worker of lostWorkers) {
+        await this._relocateInstalls(worker.name);
+      }
+      // Heartbeats expire one after another, so installs were relocated to workers
+      // that had stopped as well, and have piled up on the last ones.
+      if (this._installStore instanceof RedisInstallStore) {
+        await this._installStore.doAllRelocate();
+      }
+      await this._notifyWorkers();
+    } finally {
+      this._outage = undefined;
+    }
+  }
+
+  /**
+   * Only one of several managers may hand out the installs, or they would be moved
+   * again right after they have started. The others try within one health check
+   * interval, so the claim has to outlast that.
+   */
+  private async _claimRecovery(): Promise<boolean> {
+    if (!(this.adaptor instanceof RedisAdaptor)) return true;
+    const claimed = await this.adaptor
+      .getRedisInstance()
+      .set('recovery:manager', this._instanceName, 'EX', 15, 'NX');
+    return claimed === 'OK';
+  }
+
+  /**
+   * Let the workers apply their assignments without waiting for a full sync.
+   * If Redis has lost the assignments, they would stop everything they run. The
+   * next full sync creates the assignments again and notifies them.
+   */
+  private async _notifyWorkers() {
+    const installs = await this._installStore.getAll();
+    if (Object.keys(installs).length > 0) await this.synchronize();
+  }
+
+  private async _hasLiveWorker(): Promise<boolean> {
+    const liveWorkers = await this._workerStore.getLiveWorkerInstances();
+    return Object.keys(liveWorkers).length > 0;
   }
 
   // private _onHealthCheckFailedInstall(managedInstall: ManagedInstall) {
@@ -637,7 +753,9 @@ export class Manager {
 
   private _onHealthCheckFailedWorkerInstance(workerInstance: WorkerInstance) {
     logger.warn(`health check failed worker ${workerInstance.name}`);
-    this.onInstanceMissed(workerInstance.name);
+    this.onInstanceMissed(workerInstance.name).catch((e) => {
+      logger.error(e);
+    });
   }
 
   public async hasSubClusteredInstances(): Promise<boolean> {
@@ -651,7 +769,7 @@ export class Manager {
     timeout: number
   ): Promise<{ [key: string]: string }> {
     const waitingInstanceCount = Object.keys(
-      await this._workerStore.getAllWorkerInstances()
+      await this._workerStore.getLiveWorkerInstances()
     ).length;
     if (waitingInstanceCount === 0) {
       logger.info('There are no running worker instances.');

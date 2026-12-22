@@ -290,6 +290,9 @@ class MyWorker extends Worker {
 
 ![](./doc/images/lifecycle.png)
 
+`onStart`で例外が発生したWorkerは、`onEnd`が呼ばれて終了し、次の同期(約1分以内)で新しいWorkerとしてもう一度開始されます。
+`onStart`の実行中に停止した場合、`onEnd`は`onStart`が終わってから呼ばれます。60秒待っても終わらないときは、その時点で呼ばれます。
+
 ## Performance
 
 1マシンで操作可能なobnizデバイス数はプログラムによって異なります。リソース負荷によって調整が必要です。以下参考値となります。

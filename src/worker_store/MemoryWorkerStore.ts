@@ -59,7 +59,7 @@ export class MemoryWorkerStore extends WorkerStoreBase {
     }
   }
 
-  protected isLive(instance: WorkerInstance): boolean {
+  public isLive(instance: WorkerInstance): boolean {
     return (
       instance.updatedMillisecond >= Date.now() - WORKER_HEARTBEAT_TIMEOUT_MS
     );

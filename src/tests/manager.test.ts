@@ -87,6 +87,26 @@ describe('manager lost worker cleanup', () => {
   describe('Redis assignments', () => {
     let redis: IORedis;
     let manager: ManagerInternals;
+    let synchronize: sinon.SinonStub;
+
+    async function startWorker(name: string): Promise<void> {
+      await redis.set(`slave:${name}:heartbeat`, Date.now(), 'EX', 20);
+    }
+
+    async function installCounts(): Promise<{ [name: string]: number }> {
+      const counts: { [name: string]: number } = {};
+      for (const key of await redis.keys('workers:*')) {
+        counts[key.replace('workers:', '')] = await redis.hlen(key);
+      }
+      return counts;
+    }
+
+    function stubInstallList(devices: DeviceInfo[]): void {
+      sinon.stub(obnizCloudClientInstance, 'getCurrentEventNo').resolves(1);
+      sinon
+        .stub(obnizCloudClientInstance, 'getListFromObnizCloud')
+        .resolves(devices as Installed_Device[]);
+    }
 
     before(() => {
       // Checked here so that the in-memory tests can run without Redis.
@@ -104,7 +124,8 @@ describe('manager lost worker cleanup', () => {
       const adaptor = sinon.createStubInstance(RedisAdaptor);
       adaptor.getRedisInstance.returns(redis);
       manager = createManager(adaptor);
-      await redis.set(`slave:${destination}:heartbeat`, Date.now(), 'EX', 20);
+      synchronize = manager.synchronize as sinon.SinonStub;
+      await startWorker(destination);
       for (const device of [firstDevice, secondDevice]) {
         await manager._installStore.manualCreate(device.id, {
           instanceName: source,
@@ -285,7 +306,7 @@ describe('manager lost worker cleanup', () => {
         await redis.del(`slave:${destination}:heartbeat`);
       });
 
-      it('processes the remaining events after an update that cannot be applied', async () => {
+      it('applies a diff sync to the retained assignments', async () => {
         sinon
           .stub(obnizCloudClientInstance, 'getDiffListFromObnizCloud')
           .resolves({
@@ -296,43 +317,188 @@ describe('manager lost worker cleanup', () => {
             ],
           });
 
-        const unhandled = await collectUnhandledRejections(async () => {
-          expect(await manager._syncInstalls(true)).to.equal(true);
-        });
+        expect(await manager._syncInstalls(true)).to.equal(true);
 
-        expect(unhandled).to.deep.equal([]);
-        expect(await redis.hkeys(sourceAssignments)).to.have.members([
-          firstDevice.id,
-        ]);
+        const retained = await manager._installStore.getByWorker(source);
+        expect(retained).to.have.all.keys(firstDevice.id);
+        expect(retained[firstDevice.id].install).to.deep.equal(updatedDevice);
+        sinon.assert.notCalled(synchronize);
       });
 
-      it('completes a full sync and applies the update once a worker is back', async () => {
-        const store = manager._installStore;
-        sinon.stub(obnizCloudClientInstance, 'getCurrentEventNo').resolves(1);
-        sinon
-          .stub(obnizCloudClientInstance, 'getListFromObnizCloud')
-          .resolves([updatedDevice as Installed_Device]);
+      it('applies a full sync to the retained assignments', async () => {
+        stubInstallList([updatedDevice]);
 
         expect(await manager._syncInstalls()).to.equal(true);
 
-        expect(await redis.hkeys(sourceAssignments)).to.have.members([
-          firstDevice.id,
-        ]);
-        expect((await store.get(firstDevice.id))?.install).to.deep.equal(
-          firstDevice
-        );
-
-        await redis.set(sourceHeartbeat, Date.now(), 'EX', 20);
-        expect(await manager._syncInstalls()).to.equal(true);
-
-        expect((await store.get(firstDevice.id))?.install).to.deep.equal(
-          updatedDevice
-        );
+        const retained = await manager._installStore.getByWorker(source);
+        expect(retained).to.have.all.keys(firstDevice.id);
+        expect(retained[firstDevice.id].install).to.deep.equal(updatedDevice);
+        sinon.assert.notCalled(synchronize);
       });
 
       it('answers a key request at once instead of timing out', async () => {
         expect(await manager.request('ping', 100)).to.deep.equal({});
         sinon.assert.notCalled(manager.adaptor.keyRequest as sinon.SinonStub);
+      });
+    });
+
+    describe('once workers return after none was running', () => {
+      const third = 'third';
+
+      async function stubUnchangedInstallList(): Promise<void> {
+        const installs = await manager._installStore.getAll();
+        stubInstallList(Object.values(installs).map(({ install }) => install));
+      }
+
+      beforeEach(async () => {
+        for (const id of ['0000-0003', '0000-0004']) {
+          await manager._installStore.manualCreate(id, {
+            instanceName: source,
+            install: { ...firstDevice, id },
+            updatedMillisecond: Date.now(),
+          });
+        }
+        await startWorker(source);
+        await manager._healthCheck();
+
+        await redis.del(sourceHeartbeat, `slave:${destination}:heartbeat`);
+        await manager._healthCheck();
+        synchronize.resetHistory();
+      });
+
+      it('waits for the others before handing out the installs', async () => {
+        await startWorker(destination);
+        await manager._healthCheck();
+
+        expect(await installCounts()).to.deep.equal({ [source]: 4 });
+        sinon.assert.notCalled(synchronize);
+
+        await startWorker(third);
+        await manager._healthCheck();
+
+        expect(await installCounts()).to.deep.equal({
+          [destination]: 2,
+          [third]: 2,
+        });
+        sinon.assert.calledOnce(synchronize);
+      });
+
+      it('spreads piled-up installs without waiting if every worker is back', async () => {
+        await startWorker(source);
+        await startWorker(destination);
+        await manager._healthCheck();
+
+        expect(await installCounts()).to.deep.equal({
+          [source]: 2,
+          [destination]: 2,
+        });
+        sinon.assert.calledOnce(synchronize);
+      });
+
+      it('does not notify the workers in a full sync until they are handed out', async () => {
+        await stubUnchangedInstallList();
+        await startWorker(source);
+
+        expect(await manager._syncInstalls()).to.equal(true);
+        sinon.assert.notCalled(synchronize);
+
+        await manager._healthCheck();
+        expect(await manager._syncInstalls()).to.equal(true);
+        sinon.assert.calledTwice(synchronize);
+      });
+
+      it('keeps it that way if handing out takes longer than the interval', async () => {
+        await stubUnchangedInstallList();
+        await startWorker(source);
+        await startWorker(destination);
+        const store = manager._installStore as RedisInstallStore;
+        const relocate = store.doAllRelocate.bind(store);
+        sinon.stub(store, 'doAllRelocate').callsFake(async () => {
+          await manager._healthCheck();
+          expect(await manager._syncInstalls()).to.equal(true);
+          sinon.assert.notCalled(synchronize);
+          await relocate();
+        });
+
+        await manager._healthCheck();
+
+        sinon.assert.calledOnce(synchronize);
+      });
+
+      it('lets only one manager hand out the installs', async () => {
+        const other = createManager(manager.adaptor);
+        await other._healthCheck();
+        await startWorker(source);
+        await startWorker(destination);
+        const relocate = sinon.spy(
+          RedisInstallStore.prototype,
+          'doAllRelocate'
+        );
+
+        await manager._healthCheck();
+        await other._healthCheck();
+
+        sinon.assert.calledOnce(relocate);
+      });
+
+      it('notifies the workers at the next check if handing out has failed', async () => {
+        await startWorker(source);
+        await startWorker(destination);
+        sinon
+          .stub(manager._installStore as RedisInstallStore, 'doAllRelocate')
+          .rejects(new Error('connection lost'));
+
+        const error = await manager._healthCheck().catch((e: unknown) => e);
+        expect(error)
+          .to.be.instanceOf(Error)
+          .with.property('message', 'connection lost');
+        sinon.assert.notCalled(synchronize);
+
+        await manager._healthCheck();
+        sinon.assert.calledOnce(synchronize);
+      });
+    });
+
+    it('notifies a worker that is back at the next health check', async () => {
+      const missed = sinon.spy(manager, 'onInstanceMissed');
+      await manager._healthCheck();
+      await missed.firstCall.returnValue;
+      expect(await installCounts()).to.deep.equal({ [destination]: 2 });
+      synchronize.resetHistory();
+
+      await startWorker(source);
+      await manager._healthCheck();
+      sinon.assert.calledOnce(synchronize);
+
+      await manager._healthCheck();
+      sinon.assert.calledOnce(synchronize);
+    });
+
+    describe('after Redis has lost its data', () => {
+      beforeEach(async () => {
+        await startWorker(source);
+        await manager._healthCheck();
+        await redis.flushdb();
+        synchronize.resetHistory();
+      });
+
+      // The workers would find no assignment and stop everything they run.
+      it('does not notify the workers when their heartbeats are back', async () => {
+        await manager._healthCheck();
+        await startWorker(source);
+        await startWorker(destination);
+        await manager._healthCheck();
+
+        sinon.assert.notCalled(synchronize);
+      });
+
+      it('does not notify the workers if no install could be assigned', async () => {
+        stubInstallList([firstDevice]);
+
+        expect(await manager._syncInstalls()).to.equal(true);
+
+        expect(await installCounts()).to.deep.equal({});
+        sinon.assert.notCalled(synchronize);
       });
     });
   });
@@ -428,9 +594,14 @@ describe('manager lost worker cleanup', () => {
 
   it('handles a failure while processing a lost worker', async () => {
     const manager = createManager(sinon.createStubInstance(MemoryAdaptor));
-    (manager._workerStore as MemoryWorkerStore).addWorkerInstance(source, {
+    const workers = manager._workerStore as MemoryWorkerStore;
+    workers.addWorkerInstance(source, {
       installIds: [],
       updatedMillisecond: 0,
+    });
+    workers.addWorkerInstance(destination, {
+      installIds: [],
+      updatedMillisecond: Date.now(),
     });
     const missed = sinon
       .stub(manager, 'onInstanceMissed')
@@ -499,6 +670,24 @@ describe('manager lost worker cleanup', () => {
       expect(await workers.getAllWorkerInstances()).to.have.all.keys(
         destination
       );
+    });
+
+    it('hands out retained installs one check after a worker has joined', async () => {
+      addWorker(source, 0);
+      await assign(source, ['s1', 's2']);
+      await manager._healthCheck();
+
+      addWorker(destination, Date.now());
+      await manager._healthCheck();
+      expect(await assignedIds(source)).to.have.members(['s1', 's2']);
+      sinon.assert.notCalled(manager.synchronize as sinon.SinonStub);
+
+      await manager._healthCheck();
+      expect(await assignedIds(destination)).to.have.members(['s1', 's2']);
+      expect(await workers.getAllWorkerInstances()).to.have.all.keys(
+        destination
+      );
+      sinon.assert.calledOnce(manager.synchronize as sinon.SinonStub);
     });
 
     it('preserves assignments when the worker has recovered', async () => {

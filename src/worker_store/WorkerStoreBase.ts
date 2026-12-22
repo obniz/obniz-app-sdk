@@ -40,5 +40,5 @@ export abstract class WorkerStoreBase {
     return liveInstances;
   }
 
-  protected abstract isLive(instance: WorkerInstance): boolean;
+  public abstract isLive(instance: WorkerInstance): boolean;
 }

@@ -66,7 +66,7 @@ export class RedisWorkerStore extends WorkerStoreBase {
     return instances;
   }
 
-  protected isLive(instance: WorkerInstance): boolean {
+  public isLive(instance: WorkerInstance): boolean {
     // The heartbeat expires by TTL and is reported as 0 once it is gone. Its age
     // is not checked because it was written with the clock of another machine.
     return instance.updatedMillisecond > 0;

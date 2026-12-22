@@ -64,6 +64,7 @@ export abstract class InstallStoreBase {
   /**
    * Automatically relocates the Install.
    * @param id obnizId
+   * @param force Relocate even if the current worker is running.
    */
   public abstract autoRelocate(
     id: string,

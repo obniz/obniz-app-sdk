@@ -12,6 +12,7 @@ import {
 } from './Errors';
 import { MemoryWorkerStore } from './worker_store/MemoryWorkerStore';
 import {
+  WORKER_HEARTBEAT_TIMEOUT_MS,
   WorkerInstance,
   WorkerStoreBase,
 } from './worker_store/WorkerStoreBase';
@@ -51,8 +52,6 @@ export interface ManagerOptions {
   obnizSdkOption: SdkOption;
   customObnizFetcher?: FetcherFunction;
 }
-
-const WORKER_HEARTBEAT_TIMEOUT_MS = 30 * 1000;
 
 export class Manager {
   public adaptor: Adaptor;
@@ -231,11 +230,8 @@ export class Manager {
     const inactiveBefore = Date.now() - WORKER_HEARTBEAT_TIMEOUT_MS;
     // Every autoRelocate would fail without a live destination; the retained
     // assignments are retried by the next health check once a worker returns.
-    const workers = await this._workerStore.getAllWorkerInstances();
-    const hasLiveWorker = Object.values(workers).some(
-      (worker) => worker.updatedMillisecond >= inactiveBefore
-    );
-    if (!hasLiveWorker) {
+    const liveWorkers = await this._workerStore.getLiveWorkerInstances();
+    if (Object.keys(liveWorkers).length === 0) {
       logger.warn(`relocation of ${instanceName} deferred: no live worker`);
       return;
     }
@@ -680,7 +676,7 @@ export class Manager {
     timeout: number
   ): Promise<{ [key: string]: string }> {
     const waitingInstanceCount = Object.keys(
-      await this._workerStore.getAllWorkerInstances()
+      await this._workerStore.getLiveWorkerInstances()
     ).length;
     if (waitingInstanceCount === 0) {
       logger.info('There are no running worker instances.');

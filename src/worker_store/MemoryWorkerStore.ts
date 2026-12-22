@@ -1,4 +1,5 @@
 import {
+  WORKER_HEARTBEAT_TIMEOUT_MS,
   WorkerInstance,
   WorkerProperties,
   WorkerStoreBase,
@@ -48,11 +49,6 @@ export class MemoryWorkerStore extends WorkerStoreBase {
     return this._workerInstances[instanceName];
   }
 
-  public deleteWorkerInstance(instanceName: string): Promise<void> {
-    delete this._workerInstances[instanceName];
-    return new Promise((r) => r());
-  }
-
   public async deleteWorkerInstanceIfInactive(
     instanceName: string,
     inactiveBefore: number
@@ -61,5 +57,11 @@ export class MemoryWorkerStore extends WorkerStoreBase {
     if (worker && worker.updatedMillisecond < inactiveBefore) {
       delete this._workerInstances[instanceName];
     }
+  }
+
+  protected isLive(instance: WorkerInstance): boolean {
+    return (
+      instance.updatedMillisecond >= Date.now() - WORKER_HEARTBEAT_TIMEOUT_MS
+    );
   }
 }

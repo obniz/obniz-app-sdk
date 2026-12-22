@@ -42,7 +42,7 @@ export class MemoryInstallStore extends InstallStoreBase {
     exceptInstanceName: string[] = []
   ): Promise<WorkerInstance | null> {
     const installCounts: any = {};
-    const instances = await this._workerStore.getAllWorkerInstances();
+    const instances = await this._workerStore.getLiveWorkerInstances();
     for (const name in instances) {
       installCounts[name] = 0;
     }
@@ -90,6 +90,11 @@ export class MemoryInstallStore extends InstallStoreBase {
   ): Promise<ManagedInstall> {
     const nowInstall = await this.get(id);
     if (!nowInstall) throw new Error('NOT_INSTALLED');
+    if (!force) {
+      const liveWorkers = await this._workerStore.getLiveWorkerInstances();
+      if (liveWorkers[nowInstall.instanceName])
+        throw new Error('NO_NEED_TO_RELOCATE');
+    }
     const worker = await this.getBestWorkerInstance([nowInstall.instanceName]);
     if (!worker) throw new Error('NO_ACCEPTABLE_WORKER');
     return this.update(id, {

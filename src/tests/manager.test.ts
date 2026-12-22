@@ -16,17 +16,17 @@ import { MemoryWorkerStore } from '../worker_store/MemoryWorkerStore';
 import { RedisWorkerStore } from '../worker_store/RedisWorkerStore';
 
 interface ManagerInternals {
+  adaptor: Adaptor;
   _workerStore: MemoryWorkerStore | RedisWorkerStore;
   _installStore: MemoryInstallStore | RedisInstallStore;
   onInstanceMissed(instanceName: string): Promise<void>;
   synchronize(): Promise<void>;
+  request(key: string, timeout: number): Promise<{ [key: string]: string }>;
   _healthCheck(): Promise<void>;
   _syncInstalls(diffOnly?: boolean): Promise<boolean>;
 }
 
 const redisAddress = process.env.REDIS_URL;
-if (!redisAddress)
-  throw new Error('REDIS_URL is required to run manager tests');
 
 const source = 'source';
 const destination = 'destination';
@@ -89,11 +89,14 @@ describe('manager lost worker cleanup', () => {
     let manager: ManagerInternals;
 
     before(() => {
+      // Checked here so that the in-memory tests can run without Redis.
+      if (!redisAddress)
+        throw new Error('REDIS_URL is required to run Redis manager tests');
       redis = new IORedis(redisAddress);
     });
 
     after(async () => {
-      await redis.quit();
+      await redis?.quit();
     });
 
     beforeEach(async () => {
@@ -246,6 +249,35 @@ describe('manager lost worker cleanup', () => {
       ]);
     });
 
+    it('relocates to a live worker whose clock is behind', async () => {
+      // The key has not expired, so the worker is running whatever its clock says.
+      const skewed = Date.now() - 10 * 60 * 1000;
+      await redis.set(`slave:${destination}:heartbeat`, skewed, 'EX', 20);
+
+      await manager.onInstanceMissed(source);
+
+      expect(await redis.exists(sourceAssignments)).to.equal(0);
+      expect(await redis.hkeys(`workers:${destination}`)).to.have.members([
+        firstDevice.id,
+        secondDevice.id,
+      ]);
+    });
+
+    it('requests a key without waiting for a lost worker that holds assignments', async () => {
+      const response = { [firstDevice.id]: 'pong' };
+      (manager.adaptor.keyRequest as sinon.SinonStub).callsFake(
+        async (key: string, requestId: string) => {
+          await manager.adaptor.onKeyRequestResponse?.(
+            requestId,
+            destination,
+            response
+          );
+        }
+      );
+
+      expect(await manager.request('ping', 100)).to.deep.equal(response);
+    });
+
     describe('while no worker is running', () => {
       const updatedDevice = { ...firstDevice, configs: '{"interval":60}' };
 
@@ -296,6 +328,11 @@ describe('manager lost worker cleanup', () => {
         expect((await store.get(firstDevice.id))?.install).to.deep.equal(
           updatedDevice
         );
+      });
+
+      it('answers a key request at once instead of timing out', async () => {
+        expect(await manager.request('ping', 100)).to.deep.equal({});
+        sinon.assert.notCalled(manager.adaptor.keyRequest as sinon.SinonStub);
       });
     });
   });
@@ -405,6 +442,124 @@ describe('manager lost worker cleanup', () => {
 
     sinon.assert.calledOnceWithExactly(missed, source);
     expect(unhandled).to.deep.equal([]);
+  });
+
+  describe('in-memory assignments across several workers', () => {
+    const lost = 'lost';
+    let manager: ManagerInternals;
+    let workers: MemoryWorkerStore;
+    let installs: MemoryInstallStore;
+
+    beforeEach(() => {
+      manager = createManager(sinon.createStubInstance(MemoryAdaptor));
+      workers = manager._workerStore as MemoryWorkerStore;
+      installs = manager._installStore as MemoryInstallStore;
+    });
+
+    function addWorker(name: string, updatedMillisecond: number): void {
+      workers.addWorkerInstance(name, { installIds: [], updatedMillisecond });
+    }
+
+    async function assign(instanceName: string, ids: string[]): Promise<void> {
+      for (const id of ids) {
+        await installs.manualCreate(id, {
+          instanceName,
+          install: { ...firstDevice, id },
+          updatedMillisecond: 0,
+        });
+      }
+    }
+
+    async function assignedIds(instanceName: string): Promise<string[]> {
+      return Object.keys(await installs.getByWorker(instanceName));
+    }
+
+    it('relocates only to a live worker when several workers are lost at once', async () => {
+      addWorker(source, 0);
+      addWorker(lost, 0);
+      addWorker(destination, Date.now());
+      await assign(source, ['s1']);
+      await assign(lost, ['l1']);
+      // The live worker is the busiest, so install counts alone favor a lost one.
+      await assign(destination, ['d1', 'd2', 'd3']);
+
+      // The health check does not wait for one lost worker before the next.
+      await Promise.all([
+        manager.onInstanceMissed(source),
+        manager.onInstanceMissed(lost),
+      ]);
+
+      expect(await assignedIds(destination)).to.have.members([
+        's1',
+        'l1',
+        'd1',
+        'd2',
+        'd3',
+      ]);
+      expect(await workers.getAllWorkerInstances()).to.have.all.keys(
+        destination
+      );
+    });
+
+    it('preserves assignments when the worker has recovered', async () => {
+      addWorker(source, Date.now());
+      addWorker(destination, Date.now());
+      await assign(source, ['s1', 's2']);
+
+      await manager.onInstanceMissed(source);
+
+      expect(await assignedIds(source)).to.have.members(['s1', 's2']);
+      expect(await assignedIds(destination)).to.have.length(0);
+    });
+
+    it('retains skipped assignments after recovering during relocation', async () => {
+      addWorker(source, 0);
+      addWorker(destination, Date.now());
+      await assign(source, ['s1', 's2']);
+      const relocate = installs.autoRelocate.bind(installs);
+      let calls = 0;
+      sinon.stub(installs, 'autoRelocate').callsFake(async (id, force) => {
+        if (++calls === 2) addWorker(source, Date.now());
+        return relocate(id, force);
+      });
+
+      await manager.onInstanceMissed(source);
+
+      expect(await assignedIds(destination)).to.have.members(['s1']);
+      expect(await assignedIds(source)).to.have.members(['s2']);
+      expect(await workers.getWorkerInstance(source)).not.to.equal(undefined);
+    });
+
+    it('relocates from a live worker only when forced', async () => {
+      addWorker(source, Date.now());
+      addWorker(destination, Date.now());
+      await assign(source, ['s1']);
+
+      const error = await installs.autoRelocate('s1').catch((e: unknown) => e);
+      expect(error)
+        .to.be.instanceOf(Error)
+        .with.property('message', 'NO_NEED_TO_RELOCATE');
+      expect(await assignedIds(source)).to.have.members(['s1']);
+
+      await installs.autoRelocate('s1', true);
+      expect(await assignedIds(destination)).to.have.members(['s1']);
+    });
+
+    it('creates installs only on a live worker', async () => {
+      addWorker(lost, 0);
+
+      const error = await installs
+        .autoCreate(firstDevice.id, firstDevice)
+        .catch((e: unknown) => e);
+      expect(error)
+        .to.be.instanceOf(Error)
+        .with.property('message', 'NO_ACCEPTABLE_WORKER');
+
+      addWorker(destination, Date.now());
+      await assign(destination, ['d1']);
+      const install = await installs.autoCreate(firstDevice.id, firstDevice);
+      expect(install.instanceName).to.equal(destination);
+    });
   });
 
   describe('in-memory relocation finalization', () => {

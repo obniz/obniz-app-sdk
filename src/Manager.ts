@@ -547,7 +547,7 @@ export class Manager {
     for await (const key of Object.keys(list)) {
       const one = list[key];
       if (one.type === 'install.update' && one.payload.device) {
-        this._updateDevice(
+        await this._updateDevice(
           one.payload.device.id,
           one.payload.device as DeviceInfo
         );
@@ -590,10 +590,20 @@ export class Manager {
     if (!install) {
       return await this._addDevice(obnizId, deviceInfo);
     }
-    const updatedInstall = await this._installStore.update(obnizId, {
-      install: deviceInfo,
-    });
-    return updatedInstall;
+    try {
+      const updatedInstall = await this._installStore.update(obnizId, {
+        install: deviceInfo,
+      });
+      return updatedInstall;
+    } catch (e) {
+      // Lost workers keep their installs, so an update can arrive while no worker
+      // is running. The next full sync finds the difference again and retries.
+      if (e instanceof Error && e.message === 'NO_RUNNING_WORKER') {
+        logger.warn(`${obnizId} update deferred: no running worker`);
+        return;
+      }
+      throw e;
+    }
   }
 
   private async _deleteDevice(obnizId: string) {
@@ -654,7 +664,9 @@ export class Manager {
 
   private _onHealthCheckFailedWorkerInstance(workerInstance: WorkerInstance) {
     logger.warn(`health check failed worker ${workerInstance.name}`);
-    this.onInstanceMissed(workerInstance.name);
+    this.onInstanceMissed(workerInstance.name).catch((e) => {
+      logger.error(e);
+    });
   }
 
   public async hasSubClusteredInstances(): Promise<boolean> {

@@ -1,9 +1,11 @@
 import { after, afterEach, before, beforeEach, describe, it } from 'mocha';
 import { expect } from 'chai';
 import IORedis from 'ioredis';
+import { Installed_Device } from 'obniz-cloud-sdk/sdk';
 import sinon from 'sinon';
 import '../App';
 import { Manager } from '../Manager';
+import { AppEvent, obnizCloudClientInstance } from '../ObnizCloudClient';
 import { Adaptor } from '../adaptor/Adaptor';
 import { MemoryAdaptor } from '../adaptor/MemoryAdaptor';
 import { RedisAdaptor } from '../adaptor/RedisAdaptor';
@@ -18,6 +20,8 @@ interface ManagerInternals {
   _installStore: MemoryInstallStore | RedisInstallStore;
   onInstanceMissed(instanceName: string): Promise<void>;
   synchronize(): Promise<void>;
+  _healthCheck(): Promise<void>;
+  _syncInstalls(diffOnly?: boolean): Promise<boolean>;
 }
 
 const redisAddress = process.env.REDIS_URL;
@@ -39,7 +43,34 @@ const secondDevice: DeviceInfo = {
   configs: '{}',
 };
 
+function installEvent(
+  type: 'install.update' | 'install.delete',
+  device: DeviceInfo
+): AppEvent {
+  return { type, payload: { device } } as unknown as AppEvent;
+}
+
+/**
+ * Mocha ignores unhandled rejections, but outside of tests one ends the process.
+ */
+async function collectUnhandledRejections(
+  run: () => Promise<void>
+): Promise<unknown[]> {
+  const reasons: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => reasons.push(reason);
+  process.on('unhandledRejection', onUnhandledRejection);
+  try {
+    await run();
+    // The event is emitted only after the pending microtasks have run.
+    await new Promise((r) => setImmediate(r));
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection);
+  }
+  return reasons;
+}
+
 function createManager(adaptor: Adaptor): ManagerInternals {
+  adaptor.isReady = true;
   const manager = new Manager({
     appToken: '',
     instanceName: 'manager',
@@ -214,6 +245,59 @@ describe('manager lost worker cleanup', () => {
         secondDevice.id,
       ]);
     });
+
+    describe('while no worker is running', () => {
+      const updatedDevice = { ...firstDevice, configs: '{"interval":60}' };
+
+      beforeEach(async () => {
+        await redis.del(`slave:${destination}:heartbeat`);
+      });
+
+      it('processes the remaining events after an update that cannot be applied', async () => {
+        sinon
+          .stub(obnizCloudClientInstance, 'getDiffListFromObnizCloud')
+          .resolves({
+            maxId: 2,
+            appEvents: [
+              installEvent('install.update', updatedDevice),
+              installEvent('install.delete', secondDevice),
+            ],
+          });
+
+        const unhandled = await collectUnhandledRejections(async () => {
+          expect(await manager._syncInstalls(true)).to.equal(true);
+        });
+
+        expect(unhandled).to.deep.equal([]);
+        expect(await redis.hkeys(sourceAssignments)).to.have.members([
+          firstDevice.id,
+        ]);
+      });
+
+      it('completes a full sync and applies the update once a worker is back', async () => {
+        const store = manager._installStore;
+        sinon.stub(obnizCloudClientInstance, 'getCurrentEventNo').resolves(1);
+        sinon
+          .stub(obnizCloudClientInstance, 'getListFromObnizCloud')
+          .resolves([updatedDevice as Installed_Device]);
+
+        expect(await manager._syncInstalls()).to.equal(true);
+
+        expect(await redis.hkeys(sourceAssignments)).to.have.members([
+          firstDevice.id,
+        ]);
+        expect((await store.get(firstDevice.id))?.install).to.deep.equal(
+          firstDevice
+        );
+
+        await redis.set(sourceHeartbeat, Date.now(), 'EX', 20);
+        expect(await manager._syncInstalls()).to.equal(true);
+
+        expect((await store.get(firstDevice.id))?.install).to.deep.equal(
+          updatedDevice
+        );
+      });
+    });
   });
 
   it('skips relocation and preserves an in-memory worker when no live worker exists', async () => {
@@ -303,6 +387,24 @@ describe('manager lost worker cleanup', () => {
       (await manager._installStore.get(firstDevice.id))?.instanceName
     ).to.equal(destination);
     sinon.assert.calledOnce(manager.synchronize as sinon.SinonStub);
+  });
+
+  it('handles a failure while processing a lost worker', async () => {
+    const manager = createManager(sinon.createStubInstance(MemoryAdaptor));
+    (manager._workerStore as MemoryWorkerStore).addWorkerInstance(source, {
+      installIds: [],
+      updatedMillisecond: 0,
+    });
+    const missed = sinon
+      .stub(manager, 'onInstanceMissed')
+      .rejects(new Error('connection lost'));
+
+    const unhandled = await collectUnhandledRejections(() =>
+      manager._healthCheck()
+    );
+
+    sinon.assert.calledOnceWithExactly(missed, source);
+    expect(unhandled).to.deep.equal([]);
   });
 
   describe('in-memory relocation finalization', () => {

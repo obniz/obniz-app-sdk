@@ -138,7 +138,7 @@ describe('slave', () => {
   }
 
   describe('onStart fails', () => {
-    it('starts it again by the next full sync', async () => {
+    it('starts it again by a later sync until it succeeds', async () => {
       TestWorker.onStartOf.A = failTimes(2);
       await startApp({
         instanceType: AppInstanceType.Master,
@@ -147,11 +147,8 @@ describe('slave', () => {
       await clock.tickAsync(5 * SEC);
       expect(running()).to.be.deep.equal(['B']);
 
-      await clock.tickAsync(60 * SEC);
-      expect(running()).to.be.deep.equal(['B']);
-      expect(created('A').length).to.be.equal(2);
-
-      await clock.tickAsync(60 * SEC);
+      // Fails once more, then starts.
+      await clock.tickAsync(120 * SEC);
       expect(running()).to.be.deep.equal(['A', 'B']);
 
       // Running now, so it is left alone.

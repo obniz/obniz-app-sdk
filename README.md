@@ -292,6 +292,9 @@ The lifecycle diagram is shown below.
 
 ![](./doc/images/lifecycle.png)
 
+If `onStart` throws, the Worker ends with `onEnd`, and the next synchronization (within about a minute) starts it again as a new Worker.
+If a Worker is stopped while `onStart` is running, `onEnd` is called after `onStart` has finished, or after 60 seconds if it has not.
+
 ## Performance
 
 The number of obniz devices that can be operated on one machine depends on the program. It needs to be adjusted depending on the resource load. The following values are for reference.

@@ -10,6 +10,7 @@ import { deviceA, deviceB, deviceC } from './util/Device';
 import { appEventSamples } from './util/AppEvent';
 import { obnizCloudClientInstance } from '../ObnizCloudClient';
 import { DeviceInfo } from '../types/device';
+import { RedisAdaptor } from '../adaptor/RedisAdaptor';
 
 const redisAddress = process.env.REDIS_URL;
 if (!redisAddress) throw new Error('REDIS_URL is required to run redis tests');
@@ -89,6 +90,47 @@ describe('redis', () => {
     await app1.shutdown();
     await app2.shutdown();
   }).timeout(20 * 1000);
+
+  it('keeps the workers when the installs cannot be read from redis', async () => {
+    const app1 = new App({
+      appToken: process.env.AppToken || '',
+      workerClass: LogWorker,
+      instanceType: AppInstanceType.Slave,
+      obnizClass: DummyObniz,
+      database: 'redis',
+      instanceName: 'app1',
+      databaseConfig: redisAddress,
+    });
+    const adaptor = (app1 as any)._slave._adaptor as RedisAdaptor;
+    const redis = adaptor.getRedisInstance();
+    const synchronize = async () => {
+      await adaptor.onSynchronize?.({ syncType: 'redis' });
+      await wait(100);
+    };
+
+    await redis.hset(
+      'workers:app1',
+      deviceA.id,
+      JSON.stringify({ install: deviceA })
+    );
+    await synchronize();
+    expect(LogWorker.workers.length).to.be.equal(1);
+
+    const hgetallStub = sinon
+      .stub(redis, 'hgetall')
+      .rejects(new Error('Redis is down'));
+    await synchronize();
+    expect(hgetallStub.callCount).to.be.equal(1);
+    expect(LogWorker.workers.length).to.be.equal(1);
+
+    // An empty list is different from an unreadable one.
+    hgetallStub.restore();
+    await redis.del('workers:app1');
+    await synchronize();
+    expect(LogWorker.workers.length).to.be.equal(0);
+
+    await app1.shutdown();
+  });
 
   it('broadcast key request', async () => {
     const app1 = new App({

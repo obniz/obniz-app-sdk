@@ -88,7 +88,9 @@ export class ObnizCloudClient {
 
     const appEvents: AppEvent[] = [];
     let failCount = 0;
-    let maxId = 0;
+    // Keep the position when there is no new event. Returning 0 would make the
+    // next call read all the past events again.
+    let maxId = skip;
     while (true) {
       try {
         // 流量制限

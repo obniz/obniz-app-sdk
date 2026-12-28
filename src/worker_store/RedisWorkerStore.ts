@@ -1,5 +1,4 @@
 import { RedisAdaptor } from '../adaptor/RedisAdaptor';
-import { logger } from '../logger';
 import { WorkerInstance, WorkerStoreBase } from './WorkerStoreBase';
 
 export class RedisWorkerStore extends WorkerStoreBase {
@@ -67,19 +66,9 @@ export class RedisWorkerStore extends WorkerStoreBase {
     return instances;
   }
 
-  public async deleteWorkerInstance(instanceName: string): Promise<void> {
-    const redis = this._redisAdaptor.getRedisInstance();
-    const res1 = await redis.del(`slave:${instanceName}:heartbeat`);
-    const res2 = await redis.del(`workers:${instanceName}`);
-    if (res1 > 1) {
-      logger.warn(
-        `Invalid data detected on ${instanceName}: heartbeat delete operation returned ${res1}`
-      );
-    }
-    if (res2 > 1) {
-      logger.warn(
-        `Invalid data detected on ${instanceName}: workers delete operation returned ${res2}`
-      );
-    }
+  public isLive(instance: WorkerInstance): boolean {
+    // The heartbeat expires by TTL and is reported as 0 once it is gone. Its age
+    // is not checked because it was written with the clock of another machine.
+    return instance.updatedMillisecond > 0;
   }
 }

@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach } from 'mocha';
+import { describe, it, beforeEach } from 'mocha';
 import { DummyObniz } from './util/DummyObniz';
 import { LogWorker } from './util/LogWorker';
 import { App, AppInstanceType } from '../App';
@@ -8,27 +8,21 @@ import { wait } from '../utils/common';
 import sinon from 'sinon';
 import { deviceA, deviceB, deviceC } from './util/Device';
 import { appEventSamples } from './util/AppEvent';
-import { RedisMemoryServer } from 'redis-memory-server';
 import { obnizCloudClientInstance } from '../ObnizCloudClient';
 import { DeviceInfo } from '../types/device';
+import { RedisAdaptor } from '../adaptor/RedisAdaptor';
 
-let redisServer: RedisMemoryServer;
-let redisAddress: string;
+const redisAddress = process.env.REDIS_URL;
+if (!redisAddress) throw new Error('REDIS_URL is required to run redis tests');
 
 describe('redis', () => {
   beforeEach(async () => {
-    redisServer = new RedisMemoryServer();
-    redisAddress = `redis://${await redisServer.getHost()}:${await redisServer.getPort()}`;
-    console.log(`redis-memory-server started on ${redisAddress}`);
+    // Tests share one Redis server, so reset it to isolate each test.
+    const redis = new IORedis(redisAddress);
+    await redis.flushall();
+    await redis.quit();
     LogWorker.__reset();
     DummyObniz.__reset();
-  });
-
-  afterEach(async () => {
-    if (redisServer) {
-      await redisServer.stop();
-      console.log('redis-memory-server stopped');
-    }
   });
 
   it('not start worker', async () => {
@@ -96,6 +90,47 @@ describe('redis', () => {
     await app1.shutdown();
     await app2.shutdown();
   }).timeout(20 * 1000);
+
+  it('keeps the workers when the installs cannot be read from redis', async () => {
+    const app1 = new App({
+      appToken: process.env.AppToken || '',
+      workerClass: LogWorker,
+      instanceType: AppInstanceType.Slave,
+      obnizClass: DummyObniz,
+      database: 'redis',
+      instanceName: 'app1',
+      databaseConfig: redisAddress,
+    });
+    const adaptor = (app1 as any)._slave._adaptor as RedisAdaptor;
+    const redis = adaptor.getRedisInstance();
+    const synchronize = async () => {
+      await adaptor.onSynchronize?.({ syncType: 'redis' });
+      await wait(100);
+    };
+
+    await redis.hset(
+      'workers:app1',
+      deviceA.id,
+      JSON.stringify({ install: deviceA })
+    );
+    await synchronize();
+    expect(LogWorker.workers.length).to.be.equal(1);
+
+    const hgetallStub = sinon
+      .stub(redis, 'hgetall')
+      .rejects(new Error('Redis is down'));
+    await synchronize();
+    expect(hgetallStub.callCount).to.be.equal(1);
+    expect(LogWorker.workers.length).to.be.equal(1);
+
+    // An empty list is different from an unreadable one.
+    hgetallStub.restore();
+    await redis.del('workers:app1');
+    await synchronize();
+    expect(LogWorker.workers.length).to.be.equal(0);
+
+    await app1.shutdown();
+  });
 
   it('broadcast key request', async () => {
     const app1 = new App({
@@ -461,7 +496,8 @@ describe('redis', () => {
       3000
     );
     expect(response).to.be.deep.equal({
-      [targetWorker.deviceInfo.id]: `response from ${targetWorker.deviceInfo.id}`,
+      [targetWorker.deviceInfo.id]:
+        `response from ${targetWorker.deviceInfo.id}`,
     });
 
     // Only the target's onRequest was invoked — sender and the third

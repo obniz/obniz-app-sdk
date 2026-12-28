@@ -64,11 +64,23 @@ export abstract class InstallStoreBase {
   /**
    * Automatically relocates the Install.
    * @param id obnizId
+   * @param force Relocate even if the current worker is running.
    */
   public abstract autoRelocate(
     id: string,
     force?: boolean
   ): Promise<ManagedInstall>;
+
+  /**
+   * Finish relocation attempts without losing retained assignments or heartbeats.
+   * Remove a worker registration only if no assignments remain and its last
+   * heartbeat predates inactiveBefore, captured before relocation began.
+   * Stores whose records expire automatically need no explicit deletion.
+   */
+  public abstract finalizeWorkerRelocation(
+    instanceName: string,
+    inactiveBefore: number
+  ): Promise<void>;
 
   /**
    * Remove Install.

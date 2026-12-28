@@ -1,3 +1,8 @@
+/**
+ * A worker is regarded as lost once its last heartbeat is older than this.
+ */
+export const WORKER_HEARTBEAT_TIMEOUT_MS = 30 * 1000;
+
 export interface WorkerInstance {
   name: string;
   installIds: string[];
@@ -14,9 +19,26 @@ export abstract class WorkerStoreBase {
     instanceName: string
   ): Promise<WorkerInstance | undefined>;
 
+  /**
+   * Get every known worker, including lost ones that still hold assignments.
+   */
   public abstract getAllWorkerInstances(): Promise<{
     [instanceName: string]: WorkerInstance;
   }>;
 
-  public abstract deleteWorkerInstance(instanceName: string): Promise<void>;
+  /**
+   * Get only the workers that are currently running.
+   */
+  public async getLiveWorkerInstances(): Promise<{
+    [instanceName: string]: WorkerInstance;
+  }> {
+    const instances = await this.getAllWorkerInstances();
+    const liveInstances: { [instanceName: string]: WorkerInstance } = {};
+    for (const [name, instance] of Object.entries(instances)) {
+      if (this.isLive(instance)) liveInstances[name] = instance;
+    }
+    return liveInstances;
+  }
+
+  public abstract isLive(instance: WorkerInstance): boolean;
 }

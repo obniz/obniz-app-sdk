@@ -215,6 +215,22 @@ redisサーバーを用いたプロセス間連携と負荷分散を行います
 }
 ```
 
+tlsオプションを付与したい場合など、REDIS_URLとオプションの共存が必要な場合には以下のような指定を行ってください。
+
+```javascript
+let redisOptions = {};
+if (REDIS_URL.indexOf("rediss://") >= 0) {
+  redisOptions = {
+    REDIS_URL,
+    tls: {
+      rejectUnauthorized: false,
+    },
+  };
+} else {
+  redisOptions = REDIS_URL;
+}
+```
+
 ### `database:'mqtt'`
 
 [Example](./examples/clustered/mqtt)
@@ -289,6 +305,9 @@ class MyWorker extends Worker {
 ライフサイクル図は以下のとおりです。
 
 ![](./doc/images/lifecycle.png)
+
+`onStart`で例外が発生したWorkerは、`onEnd`が呼ばれて終了し、次の同期(約1分以内)で新しいWorkerとしてもう一度開始されます。
+`onStart`の実行中に停止した場合、`onEnd`は`onStart`が終わってから呼ばれます。60秒待っても終わらないときは、その時点で呼ばれます。
 
 ## Performance
 

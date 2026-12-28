@@ -42,7 +42,7 @@ export class MemoryInstallStore extends InstallStoreBase {
     exceptInstanceName: string[] = []
   ): Promise<WorkerInstance | null> {
     const installCounts: any = {};
-    const instances = await this._workerStore.getAllWorkerInstances();
+    const instances = await this._workerStore.getLiveWorkerInstances();
     for (const name in instances) {
       installCounts[name] = 0;
     }
@@ -90,6 +90,11 @@ export class MemoryInstallStore extends InstallStoreBase {
   ): Promise<ManagedInstall> {
     const nowInstall = await this.get(id);
     if (!nowInstall) throw new Error('NOT_INSTALLED');
+    if (!force) {
+      const liveWorkers = await this._workerStore.getLiveWorkerInstances();
+      if (liveWorkers[nowInstall.instanceName])
+        throw new Error('NO_NEED_TO_RELOCATE');
+    }
     const worker = await this.getBestWorkerInstance([nowInstall.instanceName]);
     if (!worker) throw new Error('NO_ACCEPTABLE_WORKER');
     return this.update(id, {
@@ -108,6 +113,23 @@ export class MemoryInstallStore extends InstallStoreBase {
         props.updatedMillisecond ?? this._installs[id].updatedMillisecond,
     };
     return new Promise((r) => r(this._installs[id]));
+  }
+
+  public async finalizeWorkerRelocation(
+    instanceName: string,
+    inactiveBefore: number
+  ): Promise<void> {
+    // installIds in WorkerStore is a report snapshot; _installs owns assignments.
+    const hasRemainingInstalls = Object.values(this._installs).some(
+      (install) => install.instanceName === instanceName
+    );
+    if (hasRemainingInstalls) return;
+
+    // No await between checking assignments and conditionally removing metadata.
+    return this._workerStore.deleteWorkerInstanceIfInactive(
+      instanceName,
+      inactiveBefore
+    );
   }
 
   public remove(id: string): Promise<void> {

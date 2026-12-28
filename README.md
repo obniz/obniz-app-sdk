@@ -214,6 +214,22 @@ Each machine must be able to access a common redis server.
 }
 ```
 
+When you need to configure tls and otheroptions. Use option like below.
+
+```javascript
+let redisOptions = {};
+if (REDIS_URL.indexOf("rediss://") >= 0) {
+  redisOptions = {
+    REDIS_URL,
+    tls: {
+      rejectUnauthorized: false,
+    },
+  };
+} else {
+  redisOptions = REDIS_URL;
+}
+```
+
 ### `database:'mqtt'`
 
 [Example](./examples/clustered/mqtt)
@@ -291,6 +307,9 @@ class MyWorker extends Worker {
 The lifecycle diagram is shown below.
 
 ![](./doc/images/lifecycle.png)
+
+If `onStart` throws, the Worker ends with `onEnd`, and the next synchronization (within about a minute) starts it again as a new Worker.
+If a Worker is stopped while `onStart` is running, `onEnd` is called after `onStart` has finished, or after 60 seconds if it has not.
 
 ## Performance
 

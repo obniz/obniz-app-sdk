@@ -2,9 +2,7 @@
 redis.replicate_commands()
 
 -- get slaves
-local runningWorkerKeys = redis.call('KEYS', 'slave:*:heartbeat')
 local assignedWorkerKeys = redis.call('KEYS', 'workers:*')
-if #runningWorkerKeys == 0 then return {err='NO_RUNNING_WORKER'} end
 
 -- check obnizId exist
 local nowWorkerName

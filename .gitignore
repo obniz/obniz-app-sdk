@@ -20,5 +20,9 @@ log
 /test/test*.ts
 .vscode
 
+# Local files of Claude Code. Listed here they also stay out of the npm package:
+# there is no .npmignore, so npm goes by this file.
+.claude
+
 
 dist
